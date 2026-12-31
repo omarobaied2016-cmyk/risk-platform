@@ -3819,7 +3819,19 @@ async function checkBackendAI(){
   refreshBtn();
 }
 
+const AI_FAST='claude-sonnet-5-6',AI_DEEP='claude-opus-5-6';
+// These models always think first, and the thinking counts toward max_tokens. Each caller states the
+// length of the answer it needs; the room for thinking is added here, and only the answer is returned.
 async function api(payload){
+  payload={...payload,max_tokens:Math.ceil((payload.max_tokens||4000)*1.35)+16000,output_config:{effort:payload.model===AI_DEEP?'medium':'low'}};
+  const d=await apiSend(payload);
+  if(!d||d.error)return d;
+  const text=(d.content||[]).filter(b=>b&&b.type==='text'&&b.text);
+  if(d.stop_reason==='refusal')return {error:{message:'The AI declined this request. Please rephrase it and try again.'}};
+  if(!text.length)return {error:{message:d.stop_reason==='max_tokens'?'The AI ran out of room before answering. Please try again with less content.':'The AI returned an empty response. Please try again.'}};
+  return {...d,content:[{type:'text',text:text.map(b=>b.text).join('')}]};
+}
+async function apiSend(payload){
   const key=GK();
   const headers={'Content-Type':'application/json'};
   if(key&&key!=='sk-ant-backend-managed')headers['x-api-key']=key;
@@ -4790,7 +4802,7 @@ async function generateActionPlan(projId,noPopup){
   const todayISO=new Date().toISOString().slice(0,10);
   const list=rs.map(r=>`${r.risk_id} [${r.level}|${r.type||'threat'}] ${r.description} | Response plan: ${r.mitigation||'—'} | Expected: ${r.expected_date||'ongoing'} | Owner: ${r.response_owner||r.owner||'—'}`).join('\n');
   try{
-    const data=await api({model:'claude-sonnet-4-5',max_tokens:3800,messages:[{role:'user',content:`You are a project risk-management copilot. Today is ${todayISO}. For the project "${p.name}", turn each risk's response plan into concrete, scheduled ACTION ITEMS the manager should complete to mitigate the risk BEFORE it occurs. If the manager follows every action by its due date, the risks will be well managed by project end.
+    const data=await api({model:AI_FAST,max_tokens:3800,messages:[{role:'user',content:`You are a project risk-management copilot. Today is ${todayISO}. For the project "${p.name}", turn each risk's response plan into concrete, scheduled ACTION ITEMS the manager should complete to mitigate the risk BEFORE it occurs. If the manager follows every action by its due date, the risks will be well managed by project end.
 
 ${appetitePromptBlock()}
 Prioritise actions that address risks breaching the appetite thresholds above.
@@ -5263,7 +5275,7 @@ async function generatePortfolioReport(){
   }
   
   try{
-    const data=await api({model:'claude-sonnet-4-5',max_tokens:3000,messages:[{role:'user',content:`You are a senior portfolio risk manager reviewing an ACTIVE portfolio that is continuously monitored — risks are opened, mitigated, and closed over time. Provide a comprehensive portfolio report in English in JSON format only.
+    const data=await api({model:AI_FAST,max_tokens:3000,messages:[{role:'user',content:`You are a senior portfolio risk manager reviewing an ACTIVE portfolio that is continuously monitored — risks are opened, mitigated, and closed over time. Provide a comprehensive portfolio report in English in JSON format only.
 
 Portfolio: ${currentPF.name}
 ${currentPF.description?'Description: '+currentPF.description:''}
@@ -5767,7 +5779,7 @@ async function generateLessonsLearned(){
   showLoad('Analyzing closed risks...');
   const ctx=closed.map(r=>`Risk: ${r.description} | Category: ${r.category} | Level: ${r.level} | Response: ${r.response_strategy} | Mitigation: ${r.mitigation} | Closure Notes: ${r.notes||'none'}`).join('\n');
   try{
-    const data=await api({model:'claude-sonnet-4-5',max_tokens:2500,messages:[{role:'user',content:`You are a senior risk manager analyzing closed risks from a project to extract lessons learned. Project: ${CP.name} (${CP.type}).
+    const data=await api({model:AI_FAST,max_tokens:2500,messages:[{role:'user',content:`You are a senior risk manager analyzing closed risks from a project to extract lessons learned. Project: ${CP.name} (${CP.type}).
 
 CLOSED RISKS:
 ${ctx}
@@ -6429,7 +6441,7 @@ Respond ONLY with valid JSON:
       else if(f.extype==='pdf_raw'&&f.data)parts.push({type:'document',source:{type:'base64',media_type:'application/pdf',data:f.data.split(',')[1]}});
       else if(f.text)parts.push({type:'text',text:f.text});
     }
-    const data=await api({model:'claude-opus-4-5',max_tokens:20000,messages:[{role:'user',content:parts}]});
+    const data=await api({model:AI_DEEP,max_tokens:20000,messages:[{role:'user',content:parts}]});
     if(data.error){
       const em=String(data.error.message||'');
       if(/prompt is too long|too many tokens|maximum.*tokens/i.test(em))throw new Error('TOO_LONG');
@@ -7069,7 +7081,7 @@ async function submitAddRisk(){
       const tasks=[];
       if(useSmart)tasks.push('Rewrite the "description" into a clear SMART or cause-and-effect format (threats: "Due to [cause], [event], leading to [effect]"; opportunities: "Due to [enabler], [favorable event], leading to [benefit]"). Match the language of the input.');
       if(useComplete)tasks.push('Fill any EMPTY fields: cause (root cause/source), response_strategy (threats: Avoid/Mitigate/Transfer/Accept/Escalate; opportunities: Exploit/Enhance/Share/Accept/Escalate — must target the root cause), mitigation (response plan consistent with the strategy), owner (suitable role), response_owner (suitable role). Do NOT overwrite fields that already have a value.');
-      const data=await api({model:'claude-sonnet-4-5',max_tokens:1500,messages:[{role:'user',content:`You are a project risk manager. Given this risk record for project "${CP.name}" (${CP.type}), perform these tasks:
+      const data=await api({model:AI_FAST,max_tokens:1500,messages:[{role:'user',content:`You are a project risk manager. Given this risk record for project "${CP.name}" (${CP.type}), perform these tasks:
 ${tasks.map((t,i)=>(i+1)+'. '+t).join('\n')}
 
 Current record:
@@ -7144,7 +7156,7 @@ async function translateRegister(){
     // Translate one payload; if the JSON comes back invalid (usually truncation),
     // split the payload in half and retry each half — down to single records.
     async function translateChunk(payload){
-      const data=await api({model:'claude-sonnet-4-5',max_tokens:8000,messages:[{role:'user',content:`Translate the text fields of these project risk records to ${lang}. Keep technical accuracy. Do NOT translate field names or IDs. Return ONLY a valid JSON array with the same structure (id, description, cause, mitigation, notes) and NOTHING else — no preamble, no markdown. If a field is empty keep it empty.
+      const data=await api({model:AI_FAST,max_tokens:8000,messages:[{role:'user',content:`Translate the text fields of these project risk records to ${lang}. Keep technical accuracy. Do NOT translate field names or IDs. Return ONLY a valid JSON array with the same structure (id, description, cause, mitigation, notes) and NOTHING else — no preamble, no markdown. If a field is empty keep it empty.
 
 ${JSON.stringify(payload)}`}]});
       try{
@@ -8310,7 +8322,7 @@ Write a concise executive analysis (${lang==='ar'?'in Arabic':'in English'}) —
 6. A clear verdict: is the project operating within its risk appetite?
 
 Respond ONLY with JSON: {"analysis":"<plain-text executive analysis, 150-220 words, use short paragraphs separated by \\n>"}`;
-    const data=await api({model:'claude-sonnet-4-6',max_tokens:1200,messages:[{role:'user',content:prompt}]});
+    const data=await api({model:AI_FAST,max_tokens:1200,messages:[{role:'user',content:prompt}]});
     const txt=(data&&data.content&&data.content.map(b=>b.text||'').join(''))||'';
     let analysis='';
     try{analysis=(pJSON(txt)||{}).analysis||'';}catch(e){analysis=txt;}
@@ -8838,7 +8850,7 @@ async function generateProjectReport(){
   // ONLY open risks go to the AI as the active register; closed are summarized separately.
   const risksCtx=openRisks.slice(0,20).map(r=>`${r.risk_id||'R?'}: ${r.description} | Level: ${r.level} | Cat: ${r.category} | Response: ${r.response_strategy} | Mitigation: ${r.mitigation||'none'}`).join('\n');
   try{
-    const data=await api({model:'claude-sonnet-4-5',max_tokens:3000,messages:[{role:'user',content:`You are a senior project risk manager reviewing an ACTIVE project that the manager is continuously monitoring — opening, mitigating, and closing risks over time. Write the entire report in English. Provide a comprehensive project risk report in JSON format only.
+    const data=await api({model:AI_FAST,max_tokens:3000,messages:[{role:'user',content:`You are a senior project risk manager reviewing an ACTIVE project that the manager is continuously monitoring — opening, mitigating, and closing risks over time. Write the entire report in English. Provide a comprehensive project risk report in JSON format only.
 
 Project: ${CP.name} | Value: ${CP.value||'N/A'} ${curCode()}
 ${projTypeContext(CP)}
@@ -9022,7 +9034,7 @@ async function loadProjectInsights(withSuggestions){
   const risks=CP.risks||[];
   const riskList=risks.slice(0,10).map(r=>`${r.description} (${r.category})`).join(', ');
   try{
-    const data=await api({model:'claude-sonnet-4-5',max_tokens:2500,messages:[{role:'user',content:`You are a market and geopolitical analyst for the project's industry. Respond entirely in English. Project: ${CP.name}.
+    const data=await api({model:AI_FAST,max_tokens:2500,messages:[{role:'user',content:`You are a market and geopolitical analyst for the project's industry. Respond entirely in English. Project: ${CP.name}.
 ${projTypeContext(CP)}
 Location/region: ${CP.region||'(not specified — infer the most likely region from the project name and context)'}. Contract currency: ${curCode()}.
 
@@ -9143,7 +9155,7 @@ async function translateStrings(items,lang){
   for(let start=0;start<items.length;start+=batchSize){
     const batch=items.slice(start,start+batchSize);
     const numbered=batch.map((s,i)=>`[${i}] ${s}`).join('\n'+DELIM+'\n');
-    const data=await api({model:'claude-sonnet-4-5',max_tokens:4000,messages:[{role:'user',content:`Translate each numbered segment below into ${lang}.
+    const data=await api({model:AI_FAST,max_tokens:4000,messages:[{role:'user',content:`Translate each numbered segment below into ${lang}.
 Rules:
 - Output the SAME number of segments in the same order.
 - Keep each [N] index marker exactly at the start of its segment.
@@ -9842,7 +9854,7 @@ async function generateResponseSchedule(anchorDate){
   const anchor=(anchorDate&&/^\d{4}-\d{2}-\d{2}$/.test(anchorDate))?anchorDate:today;
   const ctx=risks.slice(0,40).map(r=>`${r.risk_id||r.id?.slice(0,6)}: [${r.level}] ${r.description} | Strategy: ${r.response_strategy||'Mitigate'} | Plan: ${r.mitigation||'none'} | Owner: ${r.owner||'TBD'} | Expected: ${r.expected_date||'—'}`).join('\n');
   try{
-    const data=await api({model:'claude-sonnet-4-5',max_tokens:4000,messages:[{role:'user',content:`You are a senior project planner. Build an implementation SCHEDULE for executing the risk response plans below. Project: ${CP.name}.
+    const data=await api({model:AI_FAST,max_tokens:4000,messages:[{role:'user',content:`You are a senior project planner. Build an implementation SCHEDULE for executing the risk response plans below. Project: ${CP.name}.
 ${projTypeContext(CP)}
 Project end: ${CP.end_date||'unknown'}. Today: ${today}.
 
@@ -10236,7 +10248,7 @@ async function analyzeTrend(){
   const history=sorted.slice(-12).map(w=>`${w.date}: SPI=${w.sv}, CPI=${w.burn_rate}, CR=${w.change_requests||0}, RU=${w.resource_util||0}%, Health=${w.health_score||'?'}`).join('\n')||'No prior history';
 
   try{
-    const data=await api({model:'claude-sonnet-4-5',max_tokens:4000,messages:[{role:'user',content:`Senior project risk manager. Generate ALL output in ENGLISH.
+    const data=await api({model:AI_FAST,max_tokens:4000,messages:[{role:'user',content:`Senior project risk manager. Generate ALL output in ENGLISH.
 Project: ${CP.name} | Value: ${CP.value||'—'} ${curCode()}
 ${projTypeContext(CP)}
 Existing Risks:\n${existing}
@@ -10576,7 +10588,7 @@ RISK QUALITY RULES for new_risks (BOTH threats AND opportunities):
   }
 
   try{
-    const data=await api({model:'claude-sonnet-4-5',max_tokens:4000,messages:[{role:'user',content:parts}]});
+    const data=await api({model:AI_FAST,max_tokens:4000,messages:[{role:'user',content:parts}]});
     hideLoad();
     if(data.error){toast('Error: '+data.error.message);return;}
     let parsed;
@@ -10876,7 +10888,7 @@ ${JSON.stringify(mi).slice(0,2800)}`;
 
   showLoad(`Analyzing your risk register against the ${contextLabel} results...`);
   try{
-    const data=await api({model:'claude-sonnet-4-5',max_tokens:4000,messages:[{role:'user',content:`You are a senior project risk manager. Based on a completed ${contextLabel}, review the CURRENT risk register and recommend register changes — ONLY where the analysis clearly and materially justifies them.
+    const data=await api({model:AI_FAST,max_tokens:4000,messages:[{role:'user',content:`You are a senior project risk manager. Based on a completed ${contextLabel}, review the CURRENT risk register and recommend register changes — ONLY where the analysis clearly and materially justifies them.
 
 Project: ${CP.name} | Value: ${CP.value||'—'}
 ${projTypeContext(CP)}
@@ -11206,7 +11218,7 @@ async function runSimulation(){
   if(leverTexts.other)leverDesc.push(`Other Actions: ${leverTexts.other}`);
 
   try{
-    const data=await api({model:'claude-sonnet-4-5',max_tokens:4000,messages:[{role:'user',content:`You are a senior project risk manager running a what-if scenario simulation.
+    const data=await api({model:AI_FAST,max_tokens:4000,messages:[{role:'user',content:`You are a senior project risk manager running a what-if scenario simulation.
 
 ${appetitePromptBlock()}
 For each scenario, state whether the resulting cost and schedule exposure stays WITHIN or EXCEEDS the appetite thresholds.
@@ -11634,7 +11646,7 @@ async function generateInsights(){
   `;
 
   try{
-    const data=await api({model:'claude-sonnet-4-5',max_tokens:4000,messages:[{role:'user',content:`You are a senior risk intelligence analyst for a project located in ${CP.region||'(region not specified — infer the most likely location from the project name and context)'}.
+    const data=await api({model:AI_FAST,max_tokens:4000,messages:[{role:'user',content:`You are a senior risk intelligence analyst for a project located in ${CP.region||'(region not specified — infer the most likely location from the project name and context)'}.
 
 PROJECT CONTEXT:
 Name: ${CP.name} | Value: ${CP.value||'—'} ${curCode()}
@@ -11997,7 +12009,7 @@ async function generatePortfolioInsights(pfId){
   document.getElementById('portfInsights').innerHTML=`<div class="dash-section" style="text-align:center;padding:40px"><div class="spin" style="margin:0 auto 14px"></div><div style="font-size:15.5px;color:var(--t2)">AI analyzing ${allArticles.length} articles for portfolio impact...</div></div>`;
 
   try{
-    const data=await api({model:'claude-sonnet-4-5',max_tokens:3500,messages:[{role:'user',content:`Senior portfolio risk intelligence analyst.
+    const data=await api({model:AI_FAST,max_tokens:3500,messages:[{role:'user',content:`Senior portfolio risk intelligence analyst.
 
 PORTFOLIO: ${list.length} projects${pfRegions.length?` located in ${pfRegions.join(', ')}`:''}
 Projects: ${projNames}
@@ -12460,13 +12472,13 @@ ACTION-PLAN RULES: For reschedule_actions, use action_id values EXACTLY as shown
     .map(m=>(m.role==='user'?'User: ':'Assistant: ')+m.text).join('\n');
   const prompt=sys+'\n\n=== Conversation so far ===\n'+convo+'\n\nNow respond as the Assistant with ONLY the JSON object described above.';
   try{
-    const timeout=()=>new Promise((_,rej)=>setTimeout(()=>rej(new Error('timeout')),30000));
+    const timeout=()=>new Promise((_,rej)=>setTimeout(()=>rej(new Error('timeout')),90000));
     const isRate=d=>{try{return /rate|429|overload|too many|type 2a/i.test(JSON.stringify(d&&d.error||''));}catch(e){return false;}};
-    let data=await Promise.race([api({model:'claude-sonnet-4-5',max_tokens:1500,messages:[{role:'user',content:prompt}]}),timeout()]);
+    let data=await Promise.race([api({model:AI_FAST,max_tokens:1500,messages:[{role:'user',content:prompt}]}),timeout()]);
     if(data&&data.error&&isRate(data)){
       armMsgs.push({role:'sys',text:'The AI is busy right now — retrying in a few seconds…'});armRender();
       await new Promise(r=>setTimeout(r,6000));
-      data=await Promise.race([api({model:'claude-sonnet-4-5',max_tokens:1500,messages:[{role:'user',content:prompt}]}),timeout()]);
+      data=await Promise.race([api({model:AI_FAST,max_tokens:1500,messages:[{role:'user',content:prompt}]}),timeout()]);
       armMsgs=armMsgs.filter(m=>!(m.role==='sys'&&/retrying in a few/.test(m.text)));
     }
     armBusy=false;document.getElementById('armSendBtn').disabled=false;
@@ -12484,7 +12496,7 @@ ACTION-PLAN RULES: For reschedule_actions, use action_id values EXACTLY as shown
   }catch(e){
     armBusy=false;document.getElementById('armSendBtn').disabled=false;
     console.error('[AI Risk Manager] error:',e);
-    const msg=(e&&e.message==='timeout')?'Request timed out (30s). The server may be slow or asleep — please try again.':('Error: '+((e&&e.message)||'connection failed')+' — please try again.');
+    const msg=(e&&e.message==='timeout')?'Request timed out (90s). The server may be slow or asleep — please try again.':('Error: '+((e&&e.message)||'connection failed')+' — please try again.');
     armMsgs.push({role:'ai',text:msg});armRender();
   }
 }
@@ -14162,7 +14174,7 @@ async function suggestAI(){
       const batch=list.slice(i,i+12);showLoad(`Matching risks to activities… ${Math.min(i+12,list.length)} of ${list.length}`);
       let cand=usable;
       if(usable.length>450){const set=new Set();batch.forEach(r=>{const s=textScores(r,30);s.exact.forEach(a=>set.add(a.id));s.ranked.forEach(([,a])=>set.add(a.id));});cand=usable.filter(a=>set.has(a.id));}
-      const data=await api({model:'claude-sonnet-4-5',max_tokens:5000,messages:[{role:'user',content:`You map project risks to schedule activities for a quantitative schedule risk analysis. A planner reviews every mapping before it is used.
+      const data=await api({model:AI_FAST,max_tokens:5000,messages:[{role:'user',content:`You map project risks to schedule activities for a quantitative schedule risk analysis. A planner reviews every mapping before it is used.
 
 RULES
 - Use ONLY activity IDs from the list below, copied exactly. Never invent an ID.
