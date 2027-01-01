@@ -1,6 +1,9 @@
 const express = require('express');
 const fetch = require('node-fetch');
 const path = require('path');
+const fs = require('fs');
+const zlib = require('zlib');
+const crypto = require('crypto');
 
 const app = express();
 // Stripe webhook needs the RAW body for signature verification — exclude it from JSON parsing.
@@ -9,6 +12,29 @@ app.use((req, res, next) => {
   express.json({ limit: '50mb' })(req, res, next);
 });
 app.use(express.static(path.join(__dirname, 'public'), { index: false }));
+
+// Pages are sent compressed: the platform page goes from 1.8 MB to about 0.7 MB, so it opens faster.
+// The compressed copy is made once and kept in memory; a browser that cannot read it gets the plain file.
+const pageCache = new Map();
+function sendPage(req, res, name) {
+  const file = path.join(__dirname, 'public', name);
+  try {
+    const st = fs.statSync(file);
+    let p = pageCache.get(name);
+    if (!p || p.time !== st.mtimeMs || p.size !== st.size) {
+      const raw = fs.readFileSync(file);
+      p = { time: st.mtimeMs, size: st.size, gz: zlib.gzipSync(raw, { level: 9 }), tag: 'W/"' + crypto.createHash('sha1').update(raw).digest('hex') + '"' };
+      pageCache.set(name, p);
+    }
+    res.vary('Accept-Encoding');
+    if (!req.acceptsEncodings('gzip')) return res.sendFile(file);
+    res.set({ 'Content-Type': 'text/html; charset=UTF-8', 'Content-Encoding': 'gzip', 'Cache-Control': 'public, max-age=0', 'ETag': p.tag });
+    return res.send(p.gz);
+  } catch (e) {
+    res.removeHeader('Content-Encoding');
+    return res.sendFile(file);
+  }
+}
 
 // ─────────────────────────────────────────────
 //  SECURITY: API keys live ONLY on the server
@@ -257,13 +283,25 @@ const BRAND = {
   text: '#2B3440', sub: '#566576', muted: '#8DA0B1',
 };
 
-function emailShell(title, bodyHtml) {
-  return `<!DOCTYPE html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"></head>
-<body style="margin:0;padding:0;background:#f4f7fa;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;">
+// Every email is written in the language the person uses on the platform.
+const EM = {
+  en: {"dir": "ltr", "tag": "Project Risk, Managed by AI", "why": "You received this email because an account action was requested at riskatlas.pro.", "vS": "Confirm your RiskAtlas AI email", "vT": "Confirm your email", "vB": "Welcome to RiskAtlas AI. Use the code below to confirm your email and activate your account:", "vF": "This code expires in 15 minutes. If you didn't create an account, you can safely ignore this email.", "wS": "Welcome to RiskAtlas AI", "wT": "Welcome aboard, {0}!", "wT0": "Welcome aboard!", "wB": "Your RiskAtlas AI account is active. You're ready to identify, analyze, and monitor project risks with AI.", "wA": "Open the platform", "wF": "Need help getting started? Just reply to this email.", "rS": "Reset your RiskAtlas AI password", "rT": "Reset your password", "rB": "We received a request to reset your password. Use the code below:", "rF": "This code expires in 15 minutes. If you didn't request this, your password is still safe.", "tS": "Your assigned tasks", "tT": "Hi {0}", "tT0": "Hi there", "t1": "{0} has assigned you <b>{1}</b>", "t0": "You have been assigned <b>{1}</b>", "tP": " on <b>{0}</b>", "tE": ". Here's your consolidated list:", "n1": "1 task", "n2": "{0} tasks", "od": "overdue", "dt": "due today", "due": "due {0}", "tA": "Open RiskAtlas AI", "tF": "Please action these and update the register when done."},
+  ar: {"dir": "rtl", "tag": "مخاطر المشاريع بإدارة الذكاء الاصطناعي", "why": "وصلك هذا البريد لأن إجراءً على حسابك طُلب في riskatlas.pro.", "vS": "تأكيد بريدك في RiskAtlas AI", "vT": "أكّد بريدك الإلكتروني", "vB": "مرحبًا بك في RiskAtlas AI. استخدم الرمز التالي لتأكيد بريدك وتفعيل حسابك:", "vF": "تنتهي صلاحية هذا الرمز بعد 15 دقيقة. إذا لم تنشئ حسابًا، فتجاهل هذه الرسالة.", "wS": "مرحبًا بك في RiskAtlas AI", "wT": "أهلًا بك يا {0}", "wT0": "أهلًا بك", "wB": "حسابك في RiskAtlas AI مفعّل. يمكنك الآن تحديد مخاطر مشاريعك وتحليلها ومتابعتها بالذكاء الاصطناعي.", "wA": "فتح المنصة", "wF": "تحتاج مساعدة للبدء؟ ردّ على هذه الرسالة.", "rS": "إعادة تعيين كلمة مرور RiskAtlas AI", "rT": "إعادة تعيين كلمة المرور", "rB": "وصلنا طلب لإعادة تعيين كلمة مرورك. استخدم الرمز التالي:", "rF": "تنتهي صلاحية هذا الرمز بعد 15 دقيقة. إذا لم تطلب ذلك، فكلمة مرورك ما زالت آمنة.", "tS": "المهام المسندة إليك", "tT": "مرحبًا {0}", "tT0": "مرحبًا", "t1": "أسند إليك {0} <b>{1}</b>", "t0": "أُسند إليك <b>{1}</b>", "tP": " في <b>{0}</b>", "tE": ". هذه قائمتك كاملة:", "n1": "مهمة واحدة", "n2": "", "od": "متأخرة", "dt": "تستحق اليوم", "due": "تستحق {0}", "tA": "فتح RiskAtlas AI", "tF": "نفّذ هذه المهام وحدّث السجل عند الانتهاء."},
+  es: {"dir": "ltr", "tag": "Riesgos de proyectos, gestionados con IA", "why": "Recibió este correo porque se solicitó una acción de cuenta en riskatlas.pro.", "vS": "Confirme su correo en RiskAtlas AI", "vT": "Confirme su correo", "vB": "Le damos la bienvenida a RiskAtlas AI. Use este código para confirmar su correo y activar su cuenta:", "vF": "El código vence en 15 minutos. Si no creó una cuenta, ignore este correo.", "wS": "Le damos la bienvenida a RiskAtlas AI", "wT": "Le damos la bienvenida, {0}", "wT0": "Le damos la bienvenida", "wB": "Su cuenta de RiskAtlas AI está activa. Ya puede identificar, analizar y dar seguimiento a los riesgos de sus proyectos con IA.", "wA": "Abrir la plataforma", "wF": "¿Necesita ayuda para empezar? Responda a este correo.", "rS": "Restablezca su contraseña de RiskAtlas AI", "rT": "Restablezca su contraseña", "rB": "Recibimos una solicitud para restablecer su contraseña. Use este código:", "rF": "El código vence en 15 minutos. Si no lo solicitó, su contraseña sigue segura.", "tS": "Sus tareas asignadas", "tT": "Hola, {0}", "tT0": "Hola", "t1": "{0} le asignó <b>{1}</b>", "t0": "Se le asignaron <b>{1}</b>", "tP": " en <b>{0}</b>", "tE": ". Esta es su lista completa:", "n1": "1 tarea", "n2": "{0} tareas", "od": "vencida", "dt": "vence hoy", "due": "vence el {0}", "tA": "Abrir RiskAtlas AI", "tF": "Realice estas tareas y actualice el registro al terminar."},
+  fr: {"dir": "ltr", "tag": "Les risques de projet, gérés par l’IA", "why": "Vous recevez cet e-mail car une action de compte a été demandée sur riskatlas.pro.", "vS": "Confirmez votre e-mail RiskAtlas AI", "vT": "Confirmez votre e-mail", "vB": "Bienvenue sur RiskAtlas AI. Utilisez ce code pour confirmer votre e-mail et activer votre compte :", "vF": "Ce code expire dans 15 minutes. Si vous n’avez pas créé de compte, ignorez cet e-mail.", "wS": "Bienvenue sur RiskAtlas AI", "wT": "Bienvenue, {0}", "wT0": "Bienvenue", "wB": "Votre compte RiskAtlas AI est actif. Vous pouvez identifier, analyser et suivre les risques de vos projets avec l’IA.", "wA": "Ouvrir la plateforme", "wF": "Besoin d’aide pour démarrer ? Répondez à cet e-mail.", "rS": "Réinitialisez votre mot de passe RiskAtlas AI", "rT": "Réinitialisez votre mot de passe", "rB": "Nous avons reçu une demande de réinitialisation de votre mot de passe. Utilisez ce code :", "rF": "Ce code expire dans 15 minutes. Si vous n’avez rien demandé, votre mot de passe reste en sécurité.", "tS": "Vos tâches attribuées", "tT": "Bonjour {0}", "tT0": "Bonjour", "t1": "{0} vous a attribué <b>{1}</b>", "t0": "Il vous a été attribué <b>{1}</b>", "tP": " sur <b>{0}</b>", "tE": ". Voici votre liste complète :", "n1": "1 tâche", "n2": "{0} tâches", "od": "en retard", "dt": "à rendre aujourd’hui", "due": "échéance {0}", "tA": "Ouvrir RiskAtlas AI", "tF": "Traitez ces tâches et mettez le registre à jour une fois terminé."},
+};
+const emLang = (l) => EM[String(l || '').slice(0, 2)] || EM.en;
+const emFill = (s, ...v) => s.replace(/\{(\d)\}/g, (m, i) => v[+i] == null ? '' : v[+i]);
+const escHtml = (s) => String(s == null ? '' : s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+const emCount = (t, n) => t !== EM.ar ? (n === 1 ? t.n1 : emFill(t.n2, n)) : n === 1 ? t.n1 : n === 2 ? 'مهمتان' : n <= 10 ? `${n} مهام` : `${n} مهمة`;
+
+function emailShell(title, bodyHtml, t = EM.en) {
+  return `<!DOCTYPE html><html dir="${t.dir}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"></head>
+<body dir="${t.dir}" style="margin:0;padding:0;background:#f4f7fa;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;">
 <table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="background:#f4f7fa;padding:32px 0;">
 <tr><td align="center">
 <table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="max-width:480px;background:#ffffff;border-radius:16px;overflow:hidden;box-shadow:0 4px 24px rgba(20,28,38,.08);">
-<tr><td style="background:${BRAND.ink};padding:26px 32px;text-align:center;">
+<tr><td dir="ltr" style="background:${BRAND.ink};padding:26px 32px;text-align:center;">
 <span style="font-size:21px;font-weight:800;color:#F4F7FA;letter-spacing:1px;">RISK</span><span style="font-size:21px;font-weight:300;color:${BRAND.mist};letter-spacing:1px;">ATLAS</span>
 <span style="display:inline-block;font-size:11px;font-weight:800;color:${BRAND.cream};border:2px solid ${BRAND.cream};border-radius:6px;padding:1px 7px;margin-left:8px;letter-spacing:2px;vertical-align:middle;">AI</span>
 </td></tr>
@@ -272,41 +310,41 @@ function emailShell(title, bodyHtml) {
 ${bodyHtml}
 </td></tr>
 <tr><td style="padding:20px 32px;border-top:1px solid #eef1f5;color:${BRAND.muted};font-size:12px;line-height:1.6;text-align:center;">
-RiskAtlas AI · Project Risk, Managed by AI<br>
+RiskAtlas AI<br>${t.tag}<br>
 <a href="https://riskatlas.pro" style="color:${BRAND.slate};text-decoration:none;">riskatlas.pro</a>
 </td></tr>
 </table>
 <div style="max-width:480px;color:#b7c1cc;font-size:11px;margin-top:16px;text-align:center;line-height:1.5;">
-You received this email because an account action was requested at riskatlas.pro.
+${t.why}
 </div>
 </td></tr></table></body></html>`;
 }
 
 function codeBox(code) {
   return `<div style="background:${BRAND.creamBg};border:1px solid ${BRAND.creamLine};border-radius:12px;padding:22px;text-align:center;margin:0 0 20px;">
-      <div style="font-size:34px;font-weight:800;letter-spacing:8px;color:${BRAND.slate2};font-family:'SF Mono',Menlo,monospace;">${code}</div>
+      <div dir="ltr" style="font-size:34px;font-weight:800;letter-spacing:8px;color:${BRAND.slate2};font-family:'SF Mono',Menlo,monospace;">${code}</div>
     </div>`;
 }
 
-function tplVerify(code) {
-  return emailShell('Confirm your email', `
-    <p style="margin:0 0 20px;font-size:15px;line-height:1.6;color:${BRAND.sub};">Welcome to RiskAtlas AI. Use the code below to confirm your email and activate your account:</p>
+function tplVerify(code, t = EM.en) {
+  return emailShell(t.vT, `
+    <p style="margin:0 0 20px;font-size:15px;line-height:1.6;color:${BRAND.sub};">${t.vB}</p>
     ${codeBox(code)}
-    <p style="margin:0;font-size:13px;line-height:1.6;color:${BRAND.muted};">This code expires in 15 minutes. If you didn't create an account, you can safely ignore this email.</p>`);
+    <p style="margin:0;font-size:13px;line-height:1.6;color:${BRAND.muted};">${t.vF}</p>`, t);
 }
-function tplWelcome(name) {
-  return emailShell(`Welcome aboard, ${name}!`, `
-    <p style="margin:0 0 18px;font-size:15px;line-height:1.6;color:${BRAND.sub};">Your RiskAtlas AI account is active. You're ready to identify, analyze, and monitor project risks with AI.</p>
+function tplWelcome(name, t = EM.en) {
+  return emailShell(name ? emFill(t.wT, escHtml(name)) : t.wT0, `
+    <p style="margin:0 0 18px;font-size:15px;line-height:1.6;color:${BRAND.sub};">${t.wB}</p>
     <table role="presentation" cellpadding="0" cellspacing="0" style="margin:0 0 22px;"><tr><td style="border-radius:10px;background:${BRAND.cream};">
-      <a href="https://riskatlas.pro/app" style="display:inline-block;padding:13px 26px;font-size:15px;font-weight:700;color:${BRAND.ink};text-decoration:none;">Open the Platform</a>
+      <a href="https://riskatlas.pro/app" style="display:inline-block;padding:13px 26px;font-size:15px;font-weight:700;color:${BRAND.ink};text-decoration:none;">${t.wA}</a>
     </td></tr></table>
-    <p style="margin:0;font-size:13px;line-height:1.6;color:${BRAND.muted};">Need help getting started? Just reply to this email.</p>`);
+    <p style="margin:0;font-size:13px;line-height:1.6;color:${BRAND.muted};">${t.wF}</p>`, t);
 }
-function tplReset(code) {
-  return emailShell('Reset your password', `
-    <p style="margin:0 0 20px;font-size:15px;line-height:1.6;color:${BRAND.sub};">We received a request to reset your password. Use the code below:</p>
+function tplReset(code, t = EM.en) {
+  return emailShell(t.rT, `
+    <p style="margin:0 0 20px;font-size:15px;line-height:1.6;color:${BRAND.sub};">${t.rB}</p>
     ${codeBox(code)}
-    <p style="margin:0;font-size:13px;line-height:1.6;color:${BRAND.muted};">This code expires in 15 minutes. If you didn't request this, your password is still safe.</p>`);
+    <p style="margin:0;font-size:13px;line-height:1.6;color:${BRAND.muted};">${t.rF}</p>`, t);
 }
 
 async function sendEmail(to, subject, html, replyTo) {
@@ -324,19 +362,21 @@ async function sendEmail(to, subject, html, replyTo) {
 }
 
 app.post('/api/email/verify', emailLimiter, async (req, res) => {
-  const { to, code } = req.body || {};
+  const { to, code, lang } = req.body || {};
   if (!to || !code) return res.status(400).json({ error: 'Missing fields' });
   try {
-    await sendEmail(to, 'Confirm your RiskAtlas AI email', tplVerify(code));
+    const t = emLang(lang);
+    await sendEmail(to, t.vS, tplVerify(escHtml(code), t));
     res.json({ sent: true });
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
 app.post('/api/email/welcome', emailLimiter, async (req, res) => {
-  const { to, name } = req.body || {};
+  const { to, name, lang } = req.body || {};
   if (!to) return res.status(400).json({ error: 'Missing recipient' });
   try {
-    await sendEmail(to, 'Welcome to RiskAtlas AI', tplWelcome(name || 'there'));
+    const t = emLang(lang);
+    await sendEmail(to, t.wS, tplWelcome(String(name || '').slice(0, 60), t));
     res.json({ sent: true });
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
@@ -362,7 +402,8 @@ app.post('/api/email/reset', emailLimiter, async (req, res) => {
   try {
     const code = _genCode();
     _resetCodes.set(to, { code, expires: Date.now() + 15 * 60 * 1000, attempts: 0 });
-    await sendEmail(to, 'Reset your RiskAtlas AI password', tplReset(code));
+    const t = emLang(req.body && req.body.lang);
+    await sendEmail(to, t.rS, tplReset(code, t));
     // Always report success shape (don't leak whether the address exists).
     res.json({ sent: true });
   } catch (e) { res.status(500).json({ error: e.message }); }
@@ -428,35 +469,35 @@ app.post('/api/auth/reset-confirm', emailLimiter, async (req, res) => {
 });
 
 // ─── Share assigned tasks with a team member (one consolidated email) ───
-function tplTasks(ownerName, projectName, senderName, tasks) {
+function tplTasks(ownerName, projectName, senderName, tasks, l = EM.en) {
   const row = (t) => {
     const color = t.overdue ? '#f64e60' : (t.dueToday ? '#ffa800' : BRAND.slate);
-    const tag = t.overdue ? 'overdue' : (t.dueToday ? 'due today' : (t.due ? 'due ' + t.due : ''));
+    const tag = t.overdue ? l.od : (t.dueToday ? l.dt : (t.due ? emFill(l.due, escHtml(t.due)) : ''));
     return `<tr><td style="padding:12px 0;border-bottom:1px solid #eef1f5;">
       <table role="presentation" cellpadding="0" cellspacing="0" width="100%"><tr>
         <td width="16" valign="top" style="padding-top:5px;"><span style="display:inline-block;width:9px;height:9px;border-radius:50%;background:${color};"></span></td>
-        <td style="font:600 14px/1.45 -apple-system,Helvetica,Arial;color:${BRAND.text};">${t.title}
+        <td style="font:600 14px/1.45 -apple-system,Helvetica,Arial;color:${BRAND.text};">${escHtml(t.title)}
           <div style="font:400 12px/1.5 -apple-system,Helvetica,Arial;color:${BRAND.muted};margin-top:3px;">
-            ${[t.risk_id, t.risk_desc, tag].filter(Boolean).join(' · ')}
+            ${[escHtml(t.risk_id), escHtml(t.risk_desc), tag].filter(Boolean).join(l.dir === 'rtl' ? '، ' : ', ')}
           </div>
         </td>
       </tr></table>
     </td></tr>`;
   };
-  const n = tasks.length;
-  return emailShell(`Hi ${ownerName || 'there'}`, `
+  const n = emCount(l, tasks.length);
+  return emailShell(ownerName ? emFill(l.tT, escHtml(ownerName)) : l.tT0, `
     <p style="margin:0 0 18px;font-size:15px;line-height:1.6;color:${BRAND.sub};">
-      ${senderName ? senderName + ' has' : 'You have been'} assigned <b>${n} task${n > 1 ? 's' : ''}</b>${projectName ? ` on <b>${projectName}</b>` : ''}. Here's your consolidated list:
+      ${emFill(senderName ? l.t1 : l.t0, escHtml(senderName), n)}${projectName ? emFill(l.tP, escHtml(projectName)) : ''}${l.tE}
     </p>
     <table role="presentation" cellpadding="0" cellspacing="0" width="100%" style="margin:0 0 22px;">${tasks.map(row).join('')}</table>
     <table role="presentation" cellpadding="0" cellspacing="0"><tr><td style="border-radius:10px;background:${BRAND.cream};">
-      <a href="https://riskatlas.pro/app" style="display:inline-block;padding:13px 26px;font:700 14px -apple-system,Helvetica,Arial;color:${BRAND.ink};text-decoration:none;">Open RiskAtlas AI →</a>
+      <a href="https://riskatlas.pro/app" style="display:inline-block;padding:13px 26px;font:700 14px -apple-system,Helvetica,Arial;color:${BRAND.ink};text-decoration:none;">${l.tA}</a>
     </td></tr></table>
-    <p style="margin:18px 0 0;font-size:13px;line-height:1.6;color:${BRAND.muted};">Please action these and update the register when done.</p>`);
+    <p style="margin:18px 0 0;font-size:13px;line-height:1.6;color:${BRAND.muted};">${l.tF}</p>`, l);
 }
 
 app.post('/api/email/tasks', emailLimiter, async (req, res) => {
-  const { to, ownerName, projectName, senderName, tasks } = req.body || {};
+  const { to, ownerName, projectName, senderName, tasks, lang } = req.body || {};
   if (!to || !Array.isArray(tasks) || !tasks.length) return res.status(400).json({ error: 'Missing recipient or tasks' });
   if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(to)) return res.status(400).json({ error: 'Invalid email' });
   // cap to avoid abuse
@@ -468,8 +509,8 @@ app.post('/api/email/tasks', emailLimiter, async (req, res) => {
     overdue: !!t.overdue, dueToday: !!t.dueToday,
   }));
   try {
-    const subj = `Your assigned tasks${projectName ? ' — ' + String(projectName).slice(0, 60) : ''} (${safeTasks.length})`;
-    await sendEmail(to, subj, tplTasks(String(ownerName || '').slice(0, 80), String(projectName || '').slice(0, 80), String(senderName || '').slice(0, 80), safeTasks));
+    const l = emLang(lang), subj = `${l.tS}${projectName ? ': ' + String(projectName).slice(0, 60) : ''} (${safeTasks.length})`;
+    await sendEmail(to, subj, tplTasks(String(ownerName || '').slice(0, 80), String(projectName || '').slice(0, 80), String(senderName || '').slice(0, 80), safeTasks, l));
     res.json({ sent: true, count: safeTasks.length });
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
@@ -659,7 +700,7 @@ app.get('/api/accounts/purge', async (req, res) => {
 // ─────────────────────────────────────────────
 ['privacy', 'terms', 'cookies', 'contact'].forEach((page) => {
   app.get('/' + page, (req, res) => {
-    res.sendFile(path.join(__dirname, 'public', page + '.html'));
+    sendPage(req, res, page + '.html');
   });
 });
 
@@ -831,13 +872,13 @@ app.get('/robots.txt', (req, res) => {
   res.sendFile(path.join(__dirname, 'public', 'robots.txt'));
 });
 app.get('/app', (req, res) => {
-  res.sendFile(path.join(__dirname, 'public', 'index.html'));
+  sendPage(req, res, 'index.html');
 });
 app.get('*', (req, res) => {
   if (req.path.startsWith('/app')) {
-    res.sendFile(path.join(__dirname, 'public', 'index.html'));
+    sendPage(req, res, 'index.html');
   } else {
-    res.sendFile(path.join(__dirname, 'public', 'landing.html'));
+    sendPage(req, res, 'landing.html');
   }
 });
 
