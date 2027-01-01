@@ -53,9 +53,9 @@ const GNEWS_API_KEY = process.env.GNEWS_API_KEY || '';
 //  RATE LIMITING (simple in-memory, per-IP)
 // ─────────────────────────────────────────────
 const rateBuckets = new Map();
-function rateLimit({ windowMs, max, key }) {
+function rateLimit({ windowMs, max, key, by }) {
   return (req, res, next) => {
-    const id = (req.headers['x-forwarded-for'] || req.socket.remoteAddress || 'unknown')
+    const id = (by && by(req)) || (req.headers['x-forwarded-for'] || req.socket.remoteAddress || 'unknown')
       .toString().split(',')[0].trim();
     const bucketKey = key + ':' + id;
     const now = Date.now();
@@ -80,13 +80,224 @@ setInterval(() => {
   for (const [k, v] of rateBuckets) if (now > v.reset) rateBuckets.delete(k);
 }, 10 * 60 * 1000);
 
-const claudeLimiter = rateLimit({ windowMs: 60 * 1000, max: 40, key: 'claude' });
+const claudeLimiter = rateLimit({ windowMs: 60 * 1000, max: 80, key: 'claude', by: req => req.user && req.user.id }); // per person: an office shares one address
+const doorLimiter = rateLimit({ windowMs: 60 * 1000, max: 600, key: 'door' });
 const newsLimiter = rateLimit({ windowMs: 60 * 1000, max: 30, key: 'news' });
+
+// ─────────────────────────────────────────────
+//  AI USE: who may ask, and how much one subscription may use
+//
+//  CHANGE THE LIMITS HERE ONLY. The platform reads them from this table.
+//    pages : document pages per month (Free Trial: for the whole trial)
+//    file  : most pages in one file
+//    ai    : US dollars per month for chat, translation, reports and market signals
+//  A project uses the subscription of its owner, whoever of the team is working.
+// ─────────────────────────────────────────────
+const AI_PLANS = {
+  free_trial:   { label: 'Free Trial',   pages: 200,   file: 100,  ai: 1 },
+  starter:      { label: 'Starter',      pages: 1500,  file: 300,  ai: 5 },
+  professional: { label: 'Professional', pages: 5000,  file: 500,  ai: 15 },
+  enterprise:   { label: 'Enterprise',   pages: 15000, file: 1000, ai: 40 },
+  unlimited:    { label: 'Unlimited',    pages: null,  file: null, ai: null }, // platform administrators
+};
+AI_PLANS.pro = AI_PLANS.starter;                 // old plan names still in the database
+AI_PLANS.organization = AI_PLANS.professional;
+// A safety stop behind the page limit, in US dollars: 1 + pages x 0.01 (Starter 16, Professional 51, Enterprise 151, Free Trial 3).
+// Normal work stays far below it. It only ends the case of one file that is analyzed again and again.
+const docStop = plan => 1 + plan.pages * 0.01;
+const TRIAL_DAYS = 7, GRACE_DAYS = 3;
+const AI_ADMIN_IDS = ['a94791dd-2b34-4c11-b552-020a89ca311d'];
+const AI_ADMIN_EMAILS = ['omar.obaied2016@gmail.com'];
+
+// US dollars per million tokens: input, output, cache write, cache read
+const AI_PRICES = { opus: [4, 20, 5, 0.2], sonnet: [2, 10, 2.5, 0.1], haiku: [0.1, 0.5, 0.125, 0.01], haikuLong: [0.5, 2.5, 0.625, 0.05] };
+function aiCost(model, u) {
+  const i = +u.input_tokens || 0, o = +u.output_tokens || 0, w = +u.cache_creation_input_tokens || 0, c = +u.cache_read_input_tokens || 0;
+  const p = AI_PRICES[/opus/.test(model) ? 'opus' : /haiku/.test(model) ? (i + w + c > 100000 ? 'haikuLong' : 'haiku') : 'sonnet'];
+  return (i * p[0] + o * p[1] + w * p[2] + c * p[3]) / 1e6;
+}
+
+// These two are public: the same address and key are in the web page.
+const SB_HOME = (process.env.SUPABASE_URL || 'https://ssogxdqwcoehcoqaajxy.supabase.co').replace(/\/+$/, '');
+const SB_PUBLIC_KEY = process.env.SUPABASE_ANON_KEY || 'sb_publishable_a2Zyo0zJMuBqMxGEk4WKGQ_JNHO5KBQ';
+const aiKey = () => process.env.SUPABASE_SERVICE_KEY || '';
+
+// A small memory so that one screen does not ask the database the same thing again and again
+const memo = new Map();
+function remember(key, ms, make) {
+  const now = Date.now(), m = memo.get(key);
+  if (m && m.until > now) return m.value;
+  const value = Promise.resolve().then(make);
+  const slot = { value, until: now + ms };
+  memo.set(key, slot);
+  value.catch(() => { if (memo.get(key) === slot) memo.delete(key); });
+  return value;
+}
+setInterval(() => { const now = Date.now(); for (const [k, v] of memo) if (now > v.until) memo.delete(k); }, 60 * 1000).unref();
+
+// Who is asking: the sign-in of the platform (Supabase) is checked, never what the browser says about itself
+function whoIs(token) {
+  return remember('who:' + crypto.createHash('sha256').update(token).digest('hex'), 5 * 60 * 1000, async () => {
+    const r = await fetch(SB_HOME + '/auth/v1/user', { headers: { apikey: SB_PUBLIC_KEY, Authorization: 'Bearer ' + token } });
+    if (r.status >= 400 && r.status < 500 && r.status !== 429) return null;
+    if (!r.ok) throw new Error('sign-in check answered ' + r.status);
+    const u = await r.json();
+    if (!u || !u.id) return null;
+    let exp = 0;
+    try { exp = JSON.parse(Buffer.from(token.split('.')[1], 'base64url').toString()).exp * 1000; } catch (e) {}
+    return { id: u.id, email: String(u.email || '').toLowerCase(), exp };
+  });
+}
+async function signedIn(req, res, next) {
+  const m = /^Bearer\s+([\w.-]{20,12000})$/i.exec(req.headers.authorization || '');
+  try {
+    const u = m ? await whoIs(m[1]) : null;
+    if (!u || (u.exp && u.exp < Date.now())) return res.status(401).json({ error: { type: 'sign_in', message: 'Your session has ended. Refresh the page and sign in again.' } });
+    req.user = u;
+    next();
+  } catch (e) {
+    console.error('[ai] sign-in check:', e.message);
+    res.status(503).json({ error: { type: 'check', message: 'The sign-in could not be checked. Try again in a minute.' } });
+  }
+}
+
+async function aiDb(pathq, body) {
+  const key = aiKey();
+  const r = await fetch(SB_HOME + '/rest/v1/' + pathq, {
+    method: body ? 'POST' : 'GET',
+    headers: { apikey: key, Authorization: 'Bearer ' + key, 'Content-Type': 'application/json', ...(body && !/^rpc\//.test(pathq) ? { Prefer: 'return=minimal' } : {}) },
+    ...(body ? { body: JSON.stringify(body) } : {}),
+  });
+  const t = await r.text();
+  if (!r.ok) { const e = new Error(`${r.status} ${t.slice(0, 200)}`); e.missing = r.status === 404 || /PGRST20[25]|42P01|42883/.test(t); throw e; }
+  return t ? JSON.parse(t) : null;
+}
+
+// Limits need the service key (Railway, Variables) and ai_limits_and_documents.sql (Supabase).
+// Until both are there the AI works for signed-in people without limits, and the administrator sees a note.
+let limitsOff = { why: '', until: 0 };
+function limitsState() { return !aiKey() ? 'no_key' : limitsOff.until > Date.now() ? limitsOff.why : 'on'; }
+function limitsFailed(e) {
+  if (e.missing) { if (limitsState() === 'on') console.warn('[ai] limits are off, run ai_limits_and_documents.sql:', e.message); limitsOff = { why: 'no_table', until: Date.now() + 2 * 60 * 1000 }; }
+  else console.error('[ai] limits:', e.message);
+}
+
+// The month of a subscription runs from the day it is paid to the same day of the next month
+function addMonths(ms, n) {
+  const a = new Date(ms), y = a.getUTCFullYear(), m = a.getUTCMonth() + n, last = new Date(Date.UTC(y, m + 1, 0)).getUTCDate();
+  return Date.UTC(y, m, Math.min(a.getUTCDate(), last), a.getUTCHours(), a.getUTCMinutes(), a.getUTCSeconds());
+}
+function monthOf(anchor, now) {
+  if (!anchor) { const d = new Date(now); return [Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), 1), Date.UTC(d.getUTCFullYear(), d.getUTCMonth() + 1, 1)]; }
+  const a = new Date(anchor), d = new Date(now);
+  let n = (d.getUTCFullYear() - a.getUTCFullYear()) * 12 + d.getUTCMonth() - a.getUTCMonth();
+  if (addMonths(anchor, n) > now) n--;
+  return [addMonths(anchor, n), addMonths(anchor, n + 1)];
+}
+
+// The subscription that pays: the owner of the project when the person is in the team of the project, otherwise the person
+const pidOk = p => (/^[\w-]{1,64}$/.test(String(p || '')) ? String(p) : '');
+function payer(user, pid) {
+  if (!pid) return Promise.resolve({ owner: user.id, role: 'owner' });
+  return remember('pay:' + pid + ':' + user.id, 60 * 1000, async () => {
+    const p = await aiDb(`projects?id=eq.${encodeURIComponent(pid)}&select=user_id`), o = p && p[0] && p[0].user_id;
+    if (!o) return { owner: user.id, role: 'none' };
+    if (o === user.id) return { owner: o, role: 'owner' };
+    const m = await aiDb(`project_members?project_id=eq.${encodeURIComponent(pid)}&user_email=eq.${encodeURIComponent(user.email)}&select=role`);
+    return m && m.length ? { owner: o, role: m.some(x => x.role === 'editor') ? 'editor' : 'viewer' } : { owner: user.id, role: 'none' };
+  });
+}
+function planOf(owner) {
+  return remember('plan:' + owner, 60 * 1000, async () => {
+    const u = ((await aiDb(`users?id=eq.${encodeURIComponent(owner)}&select=*`)) || [])[0] || {};
+    const now = Date.now(), day = 86400000, end = Date.parse(u.current_period_end || '') || 0, start = Date.parse(u.plan_start || '') || 0;
+    if (u.role === 'admin' || AI_ADMIN_IDS.includes(owner) || AI_ADMIN_EMAILS.includes(String(u.email || '').toLowerCase())) u.plan = 'unlimited';
+    let plan = AI_PLANS[u.plan] ? u.plan : 'free_trial', active = true;
+    if (plan === 'free_trial') active = !start || start + TRIAL_DAYS * day > now;
+    else if (plan !== 'unlimited' && ((u.subscription_status && !['active', 'trialing'].includes(u.subscription_status)) || (end && end + GRACE_DAYS * day < now))) { plan = 'free_trial'; active = false; }
+    const [from, to] = plan === 'free_trial' ? [0, 0] : monthOf(end || start, now);
+    return { plan, ...AI_PLANS[plan], active, from, to };
+  });
+}
+async function usedBy(owner, from) {
+  return remember('used:' + owner + ':' + from, 20 * 1000, async () => {
+    const u = (await aiDb('rpc/ai_used', { p_owner: owner, p_from: new Date(from).toISOString() })) || {};
+    return { pages: +u.pages || 0, doc: +u.doc || 0, ai: +u.ai || 0 };
+  });
+}
+async function account(user, pid) {
+  const { owner, role } = await payer(user, pid), plan = await planOf(owner), used = await usedBy(owner, plan.from);
+  return { owner, role, plan, used };
+}
+const endOf = a => (a.plan.to ? new Date(a.plan.to).toISOString() : null);
+
+// Before a request: is there something left in the subscription?
+async function aiGate(req, res, next) {
+  const pid = pidOk(req.headers['x-ra-project']), kind = req.headers['x-ra-kind'] === 'doc' ? 'doc' : 'ai';
+  req.ai = { pid, kind, owner: req.user.id, from: 0 };
+  const b = req.body || {};
+  if (!/^claude-(opus|sonnet|haiku)-[\w-]+$/.test(b.model || '') || !Array.isArray(b.messages)) return res.status(400).json({ error: { type: 'request', message: 'This AI request is not supported.' } });
+  const body = {};                                // only what the platform uses goes on to the AI
+  for (const k of ['model', 'messages', 'system', 'max_tokens', 'temperature', 'output_config', 'thinking', 'stop_sequences']) if (b[k] !== undefined) body[k] = b[k];
+  body.max_tokens = Math.max(1, Math.min(64000, parseInt(b.max_tokens, 10) || 4000));
+  req.aiBody = body;
+  if (limitsState() !== 'on') return next();
+  try {
+    const a = await account(req.user, pid);
+    req.ai.owner = a.owner; req.ai.from = a.plan.from;
+    const stop = (type, message) => res.status(402).json({ error: { type, message, resets: endOf(a) } });
+    if (kind === 'doc') {
+      if (!a.plan.active) return stop('plan_ended', 'The subscription has ended. Renew it to analyze documents.');
+      if (a.plan.pages != null && a.used.doc >= docStop(a.plan)) return stop('limit_doc', 'The document analysis included in this plan is used up.');
+    } else if (a.plan.ai != null && a.used.ai >= a.plan.ai) return stop('limit_ai', 'The AI assistance included in this plan is used up.');
+  } catch (e) { limitsFailed(e); }                // a fault in the counter never stops the work of a customer
+  next();
+}
+// After a request: write down what it really cost
+function aiRecord(req, model, usage) {
+  if (!usage || limitsState() !== 'on') return;
+  const { owner, kind, pid, from } = req.ai, cost = aiCost(model || req.aiBody.model, usage);
+  const m = memo.get('used:' + owner + ':' + from);
+  if (m) m.value = m.value.then(u => ({ ...u, [kind]: u[kind] + cost }));
+  aiDb('ai_usage', { owner_id: owner, user_id: req.user.id, project_id: pid || null, kind, model: String(model || req.aiBody.model).slice(0, 60), input_tokens: (+usage.input_tokens || 0) + (+usage.cache_creation_input_tokens || 0) + (+usage.cache_read_input_tokens || 0), output_tokens: +usage.output_tokens || 0, cost: +cost.toFixed(6) })
+    .catch(limitsFailed);
+}
+
+// What the platform shows: pages used and left
+app.get('/api/usage', doorLimiter, signedIn, async (req, res) => {
+  res.set('Cache-Control', 'no-store');
+  const state = limitsState();
+  if (state !== 'on') return res.json({ limits: state });
+  try {
+    const a = await account(req.user, pidOk(req.query.project)), L = a.plan;
+    res.json({ limits: limitsState(), plan: L.plan, label: L.label, active: L.active, mine: a.owner === req.user.id,
+      pages: { used: a.used.pages, limit: L.pages }, file: L.file, ai: L.ai == null ? null : Math.min(100, Math.round(a.used.ai / L.ai * 100)), from: L.from ? new Date(L.from).toISOString() : null, resets: endOf(a) });
+  } catch (e) { limitsFailed(e); res.json({ limits: limitsState() === 'on' ? 'unknown' : limitsState() }); }
+});
+
+// Before documents are read: their pages are counted once. The same file is never counted twice.
+app.post('/api/docs/reserve', doorLimiter, signedIn, async (req, res) => {
+  const pid = pidOk((req.body || {}).project_id), files = ((req.body || {}).files || []).slice(0, 200)
+    .map(f => ({ sha: String((f || {}).sha256 || '').toLowerCase(), name: String((f || {}).name || '').slice(0, 200), pages: Math.ceil(+(f || {}).pages) || 0 }));
+  if (!pid || !files.length || files.some(f => !/^[0-9a-f]{64}$/.test(f.sha) || f.pages < 1 || f.pages > 100000)) return res.status(400).json({ error: { type: 'request', message: 'This AI request is not supported.' } });
+  if (limitsState() !== 'on') return res.json({ ok: true, limits: limitsState() });
+  try {
+    const a = await account(req.user, pid), L = a.plan;
+    if (L.plan !== 'unlimited' && (a.role === 'viewer' || a.role === 'none')) return res.status(403).json({ error: { type: 'role', message: 'You can view this project but not analyze documents in it.' } });
+    if (!L.active) return res.status(402).json({ error: { type: 'plan_ended', message: 'The subscription has ended. Renew it to analyze documents.' } });
+    const big = files.find(f => L.file != null && f.pages > L.file);
+    if (big) return res.status(402).json({ error: { type: 'limit_file', message: 'A file has more pages than this plan allows.', name: big.name, pages: big.pages, limit: L.file } });
+    const r = await aiDb('rpc/ai_reserve', { p_owner: a.owner, p_user: req.user.id, p_project: pid, p_from: new Date(L.from).toISOString(), p_limit: L.pages, p_files: files.map(f => ({ sha: f.sha, pages: f.pages })) });
+    memo.delete('used:' + a.owner + ':' + L.from);
+    if (!r.ok) return res.status(402).json({ error: { type: 'limit_pages', message: 'These files need more pages than are left in this plan.', need: r.need, left: Math.max(0, L.pages - r.used), limit: L.pages, resets: endOf(a) } });
+    res.json({ ok: true, limits: 'on', counted: r.need, used: r.used, limit: L.pages });
+  } catch (e) { limitsFailed(e); res.json({ ok: true, limits: 'unknown' }); }
+});
 
 // ─────────────────────────────────────────────
 //  Claude proxy — key from server env only
 // ─────────────────────────────────────────────
-app.post('/api/claude', claudeLimiter, async (req, res) => {
+app.post('/api/claude', doorLimiter, signedIn, claudeLimiter, aiGate, async (req, res) => {
   if (!ANTHROPIC_API_KEY) {
     return res.status(503).json({ error: { message: 'AI service not configured. Administrator must set ANTHROPIC_API_KEY.' } });
   }
@@ -98,7 +309,7 @@ app.post('/api/claude', claudeLimiter, async (req, res) => {
   //    "Invalid response body ... Premature close". Streaming keeps the connection
   //    active with a steady trickle of small chunks, which is Anthropic's own
   //    recommended pattern for large-output requests and avoids this failure mode.
-  const upstreamBody = { ...req.body, stream: true };
+  const upstreamBody = { ...req.aiBody, stream: true };
   const MAX_ATTEMPTS = 2;
   let lastErr = null;
   for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
@@ -121,10 +332,11 @@ app.post('/api/claude', claudeLimiter, async (req, res) => {
 
       // ── Parse the SSE stream and reassemble a standard Messages API response ──
       const contentBlocks = [];   // { type, text? , ...tool_use fields }
-      let stopReason = null, stopSequence = null, usage = null, modelName = req.body.model || null, msgId = null;
+      let stopReason = null, stopSequence = null, usage = null, modelName = req.aiBody.model || null, msgId = null;
       let buf = '';
+      const text = new TextDecoder();               // an Arabic letter can arrive in two pieces
       for await (const chunk of response.body) {
-        buf += chunk.toString('utf8');
+        buf += text.decode(chunk, { stream: true });
         let idx;
         while ((idx = buf.indexOf('\n\n')) !== -1) {
           const rawEvent = buf.slice(0, idx);
@@ -163,6 +375,7 @@ app.post('/api/claude', claudeLimiter, async (req, res) => {
               if (evt.usage) usage = { ...(usage || {}), ...evt.usage };
               break;
             case 'error':
+              aiRecord(req, modelName, usage);
               throw new Error(evt.error?.message || 'Upstream stream error');
             default:
               break; // message_stop, ping — nothing to accumulate
@@ -170,6 +383,7 @@ app.post('/api/claude', claudeLimiter, async (req, res) => {
         }
       }
 
+      aiRecord(req, modelName, usage);
       return res.status(200).json({
         id: msgId,
         type: 'message',
@@ -198,19 +412,23 @@ app.post('/api/claude', claudeLimiter, async (req, res) => {
 // it arrives: the first bytes reach the client within seconds, the connection is
 // continuously active, and Railway never times it out. The browser reassembles
 // the message (see api() in the frontend). Non-large calls can use this too.
-app.post('/api/claude/stream', claudeLimiter, async (req, res) => {
+app.post('/api/claude/stream', doorLimiter, signedIn, claudeLimiter, aiGate, async (req, res) => {
   if (!ANTHROPIC_API_KEY) {
     return res.status(503).json({ error: { message: 'AI service not configured. Administrator must set ANTHROPIC_API_KEY.' } });
   }
+  let model = req.aiBody.model, usage = null;
+  const gone = new AbortController();               // the person closed the page: the AI stops too, and costs nothing more
+  res.on('close', () => { if (!res.writableEnded) gone.abort(); });
   try {
     const upstream = await fetch('https://api.anthropic.com/v1/messages', {
+      signal: gone.signal,
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
         'x-api-key': ANTHROPIC_API_KEY,
         'anthropic-version': '2023-06-01',
       },
-      body: JSON.stringify({ ...req.body, stream: true }),
+      body: JSON.stringify({ ...req.aiBody, stream: true }),
     });
     if (!upstream.ok) {
       const errData = await upstream.json().catch(() => ({ error: { message: 'Upstream error ' + upstream.status } }));
@@ -223,16 +441,31 @@ app.post('/api/claude/stream', claudeLimiter, async (req, res) => {
     res.setHeader('Connection', 'keep-alive');
     res.setHeader('X-Accel-Buffering', 'no'); // disable proxy buffering where honoured
     if (res.flushHeaders) res.flushHeaders();
+    const text = new TextDecoder();
+    let tail = '';
+    const note = line => {                          // the two events that say what the request cost
+      if (!/^data:.{0,300}"message_(start|delta)"/.test(line)) return;
+      try {
+        const e = JSON.parse(line.slice(5));
+        if (e.type !== 'message_start' && e.type !== 'message_delta') return;
+        if (e.message) { model = e.message.model || model; usage = e.message.usage || usage; }
+        if (e.usage) usage = { ...(usage || {}), ...e.usage };
+      } catch (err) {}
+    };
     for await (const chunk of upstream.body) {
       res.write(chunk);
       if (res.flush) res.flush();
+      const L = (tail + text.decode(chunk, { stream: true })).split('\n');
+      tail = L.pop();
+      L.forEach(note);
     }
+    note(tail);
     res.end();
   } catch (error) {
     // If we haven't sent headers yet, return JSON; otherwise close the stream.
     if (!res.headersSent) res.status(500).json({ error: { message: error.message } });
     else { try { res.end(); } catch (e) {} }
-  }
+  } finally { aiRecord(req, model, usage); }
 });
 
 app.get('/api/claude/status', (req, res) => {
@@ -496,7 +729,7 @@ function tplTasks(ownerName, projectName, senderName, tasks, l = EM.en) {
     <p style="margin:18px 0 0;font-size:13px;line-height:1.6;color:${BRAND.muted};">${l.tF}</p>`, l);
 }
 
-app.post('/api/email/tasks', emailLimiter, async (req, res) => {
+app.post('/api/email/tasks', emailLimiter, signedIn, async (req, res) => {
   const { to, ownerName, projectName, senderName, tasks, lang } = req.body || {};
   if (!to || !Array.isArray(tasks) || !tasks.length) return res.status(400).json({ error: 'Missing recipient or tasks' });
   if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(to)) return res.status(400).json({ error: 'Invalid email' });
